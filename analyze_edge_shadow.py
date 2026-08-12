@@ -138,6 +138,8 @@ def main():
     # ─── 7) SHADOW TP ANALIZI (paralel, karar için) ───
     print(f"\n7) SHADOW TP ANALIZI (1.5×ATR ve 2.0×ATR hedefleri)")
     print(f"   Kural: shadow hit = (hit_at kaydı var) VEYA (peak hedefi geçti)")
+    print("   ⚠ HINDSIGHT: shadow_hit ordering test ETMEZ (hit_at VEYA peak>=target).")
+    print("   ⚠ Sim PnL ust-sinir/gecersiz — TP-once-STOP DEGIL. Karar icin KULLANMA.")
     def shadow_hit(r, label):
         if r.get(f"{label}_hit_at"):
             return True

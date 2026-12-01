@@ -119,3 +119,46 @@ değil "tamir" yapıyoruz.
 Bu döküman değiştirilirse, **neden değiştirildiği** burada belgelenmeli.
 
 - 2026-06-08: İlk versiyon (Hetzner RISK_BRAIN_POLICY'sinden uyarlandı)
+
+
+## EK-T: Taleb ekleri (Skin in the Game) — 1 Ara 2026
+
+Kapsam: G-DIVE ekosisteminin tamamı (g-dive-gex/C4, gdive-options, gdive-spx, g-dive-alpha).
+Bu ekler mevcut 5-gate ve min 20-30 trade eşiğinin ÜSTÜNE gelir, onları değiştirmez.
+Ana ilke: önce batmamak, getiri sonra gelir. Bir stratejinin ortalaması pozitif olsa da batma ihtimali varsa, zaman içinde batar.
+
+### T1 — Batış yasağı / DD kill switch
+- Her canlı veya paper trader'ın kodda bir drawdown sigortası olmalı. Bu bir karar kuralı değil, sigorta.
+- C4 başlangıç değerleri (equity peak'ten kümülatif realized + unrealized DD):
+  - **Uyarı (Sev2):** DD ≥ $1,500 (≈ retro max DD, 1x) → log + bildirim, sistem çalışmaya devam eder.
+  - **Kill:** DD ≥ $2,275 (= 1.5 × retro max DD) → YENİ TRADE AÇILMAZ. Açık pozisyon kendi STOP/TP/TRAIL'i ile kapanır. Yeniden başlatma manuel ve gerekçesi yazılı olur.
+- Ard arda STOP veya TRAIL_STOP serisi tek başına kill sebebi DEĞİLDİR (chop rejiminde normaldir, bkz. 21-27 Kas: 5 TRAIL_STOP, −$954).
+- Deploy sırası: önce observe-only (`would_kill` log), sonra 2-4 hafta izleme, sonra aktif.
+  Retro kontrol: 22 trade'de max DD $1,515 → kill hiç tetiklenmezdi (yanlış alarm yok).
+- Eşikler sabit değil: size ya da sermaye değişirse eşikler aynı oranda yeniden hesaplanır.
+
+### T2 — Korelasyonlu pozisyon testi
+- Aynı yönde birden fazla pozisyon açan her öneri (multi-slot, pyramid, paralel kanal) için deploy öncesi zorunlu soru:
+  **"Bütün açık pozisyonlar aynı anda STOP olursa toplam kayıp ne olur?"**
+- Kural: toplam açık risk (Σ entry→stop mesafesi × size) ≤ kill eşiğinin %50'si (C4 için ≤ $1,137).
+- Kademeli düşüşte görülen kazanç (15 Kas, +$7,893) V-dönüşte aynı yapının toplu kaybına çevrilebilir. Öneri iki senaryoyla birlikte sunulur.
+
+### T3 — Dış tezlerde pozisyon şartı
+- Dış analist, thread ya da rapor (Kerem π, KMQuant, X hesapları vb.) iki sınıfa ayrılır:
+  - **Bağlam:** mekanizma, harita, veri. Okunur ve notlanır.
+  - **Karar girdisi:** YALNIZCA kaynak kendi pozisyonunu ve doğrulanabilir geçmiş performansını açıklıyorsa ve tez bizim verimizle prospektif olarak test edilebiliyorsa.
+- Pozisyonu açıklanmamış bir tez, gate'e, filtreye ya da size kararına doğrudan giremez.
+- Referans: Kerem π'nin "18-20 Kas tepki yükselişi" tezi gerçekleşmedi (21 Kas).
+
+### T4 — Lindy filtresi (yeni sinyal adayları)
+- Yeni bir sinyal ya da filtre araştırmaya alınmadan önce üç soru yazılı olarak cevaplanır:
+  1. Bu fikir kaç yıldır ve kaç farklı piyasada kullanılıyor?
+  2. Kaç farklı rejimden geçti (boğa, ayı, chop, kriz)?
+  3. Mevcut bir metriğin fiyat gölgesi mi? (gex_z dersi: predictive −0.208, contemporaneous +0.824)
+- Basit ve eski olan önce gelir. Yeni ve karmaşık olanın ispat yükü daha ağırdır.
+- Referans: trend-following hayatta kaldı. gex_z, VPIN, Hurst/ADF, v2-v6 filtreleri ve TALEB modülü elendi (retro güçlü → prospektif %0).
+
+### T5 — Çıkararak iyileştirme (via negativa)
+- Eklemeden önce çıkarmayı düşün. Ölü modüller log kirliliği ve gizli risk üretir.
+- Açık iş: `taleb_integration_patch.py` kaldırılacak (direction_correct %21.6, rastgeleden kötü).
+  Taleb'in kendisi yön tahminine karşı olduğu için bu silme, kitaba uygun bir adım.

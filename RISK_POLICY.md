@@ -130,17 +130,17 @@ Ana ilke: önce batmamak, getiri sonra gelir. Bir stratejinin ortalaması poziti
 ### T1 — Batış yasağı / DD kill switch
 - Her canlı veya paper trader'ın kodda bir drawdown sigortası olmalı. Bu bir karar kuralı değil, sigorta.
 - C4 başlangıç değerleri (equity peak'ten kümülatif realized + unrealized DD):
-  - **Uyarı (Sev2):** DD ≥ $1,500 (≈ retro max DD, 1x) → log + bildirim, sistem çalışmaya devam eder.
-  - **Kill:** DD ≥ $2,275 (= 1.5 × retro max DD) → YENİ TRADE AÇILMAZ. Açık pozisyon kendi STOP/TP/TRAIL'i ile kapanır. Yeniden başlatma manuel ve gerekçesi yazılı olur.
+  - **Uyarı (Sev2):** DD ≥ %15 of peak (≈$1,600) → `[TRADER] SEV2 DD UYARI` log, sistem çalışmaya devam eder.
+  - **Kill:** DD ≥ %20 of peak (≈$2,000, INVARIANTS max_drawdown_pct) → YENİ TRADE AÇILMAZ. Açık pozisyon kendi STOP/TP/TRAIL'i ile kapanır. Yeniden başlatma: en az 24h sonra `python3 dd_reset.py "gerekçe"` (peak o anki equity'ye taşınır).
 - Ard arda STOP veya TRAIL_STOP serisi tek başına kill sebebi DEĞİLDİR (chop rejiminde normaldir, bkz. 21-27 Kas: 5 TRAIL_STOP, −$954).
-- Deploy sırası: önce observe-only (`would_kill` log), sonra 2-4 hafta izleme, sonra aktif.
+- Deploy: 3 Ara 2026 (patch_killswitch.py). Halt artık sadece yeni girişi keser, açık pozisyon exit yönetimi sürer. DD tüm geçmiş üzerinden.
   Retro kontrol: 22 trade'de max DD $1,515 → kill hiç tetiklenmezdi (yanlış alarm yok).
 - Eşikler sabit değil: size ya da sermaye değişirse eşikler aynı oranda yeniden hesaplanır.
 
 ### T2 — Korelasyonlu pozisyon testi
 - Aynı yönde birden fazla pozisyon açan her öneri (multi-slot, pyramid, paralel kanal) için deploy öncesi zorunlu soru:
   **"Bütün açık pozisyonlar aynı anda STOP olursa toplam kayıp ne olur?"**
-- Kural: toplam açık risk (Σ entry→stop mesafesi × size) ≤ kill eşiğinin %50'si (C4 için ≤ $1,137).
+- Kural: toplam açık risk (Σ entry→stop mesafesi × size) ≤ kill eşiğinin %50'si (C4 için ≤ $1,000).
 - Kademeli düşüşte görülen kazanç (15 Kas, +$7,893) V-dönüşte aynı yapının toplu kaybına çevrilebilir. Öneri iki senaryoyla birlikte sunulur.
 
 ### T3 — Dış tezlerde pozisyon şartı

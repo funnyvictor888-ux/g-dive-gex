@@ -16,7 +16,7 @@ INVARIANTS = {
     "max_daily_trades": 6,
 }
 
-def check_invariants(open_trades, closed_trades, price):
+def check_invariants(open_trades, closed_trades, price, dd_trades=None):
     violations = []
     if len(open_trades) >= INVARIANTS["max_open_trades"]:
         violations.append(f"MAX_OPEN: {len(open_trades)}")
@@ -32,12 +32,30 @@ def check_invariants(open_trades, closed_trades, price):
     if dn >= INVARIANTS["max_daily_trades"]:
         violations.append(f"DAILY_TRADES: {dn}")
     CAPITAL=10000;eq=CAPITAL;pk=CAPITAL
-    for t in sorted(closed_trades, key=lambda x: x.get("exit_date") or ""):
+    _rst = _dd_reset_ts()  # EK-T/T1: DD_RESET notu varsa peak o ana taşınır
+    _norm = lambda s: (s or "").replace("T"," ")[:16]
+    _applied = False
+    for t in sorted(dd_trades or closed_trades, key=lambda x: x.get("exit_date") or ""):
+        if _rst and not _applied and _norm(t.get("exit_date")) > _rst:
+            pk = eq; _applied = True
         eq+=(t.get("pnl") or 0)
         if eq>pk: pk=eq
+    if _rst and not _applied: pk = eq
+    if _rst: print(f"[TRADER] DD baz DD_RESET {_rst} sonrası")
     dd=(pk-eq)/pk if pk>0 else 0
     if dd>=INVARIANTS["max_drawdown_pct"]: violations.append(f"MAX_DD: {dd*100:.1f}%")
+    elif dd>=0.15: print(f"[TRADER] SEV2 DD UYARI: {dd*100:.1f}% (peak ${pk:.0f}, eq ${eq:.0f}) — kill %{INVARIANTS['max_drawdown_pct']*100:.0f}")
+    else: print(f"[TRADER] DD {dd*100:.1f}% (peak ${pk:.0f}, eq ${eq:.0f})")
     return len(violations)==0, violations
+
+def _dd_reset_ts():
+    """Son DD_RESET notunun zamanı (YYYY-MM-DD HH:MM) ya da None."""
+    import urllib.request, json as _j
+    try:
+        req=urllib.request.Request(f"{SUPABASE_URL}/rest/v1/option_notes?text=ilike.DD_RESET*&order=id.desc&limit=1",headers={"apikey":SUPABASE_KEY,"Authorization":f"Bearer {SUPABASE_KEY}"})
+        with urllib.request.urlopen(req, timeout=10) as r: rows=_j.loads(r.read())
+        return (rows[0].get("date") or "").replace("T"," ")[:16] if rows else None
+    except Exception: return None
 
 def check_halt_status():
     import urllib.request, json as _j
@@ -52,6 +70,12 @@ def check_halt_status():
     except: return False
 
 def log_halt(reason, violations):
+    import os as _os
+    from datetime import datetime as _dt0
+    _stamp = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), f".halt_logged_{_dt0.utcnow():%Y%m%d}")
+    if _os.path.exists(_stamp): return
+    try: open(_stamp, "w").close()
+    except Exception: pass
     import urllib.request, json as _j
     from datetime import datetime as _dt
     try:
@@ -116,7 +140,7 @@ COST_CONFIG = {
 TRAIL_PCT = 0.03
 
 SHADOW_TRAIL_PCT = 0.08
-SHADOW_TRAIL_PCTS = [0.06, 0.08, 0.10]
+SHADOW_TRAIL_PCTS = [0.005, 0.01, 0.015, 0.03]  # 30 Eki revize; 3 Ara: 0.03 = AÇIK KUYRUK (TP/partial/DTE yok, canlı trail ile aynı)
 
 def _record_trailing_shadow(t, real_exit, real_pnl, cfg):
     try:
@@ -137,6 +161,25 @@ def _record_trailing_shadow(t, real_exit, real_pnl, cfg):
     except Exception as e:
         print(f"[SHADOW] record hata (gercek trade etkilenmez): {e}")
 
+def open_trailing_shadow(t, cfg):
+    """Trade acilirken 3 shadow row olustur (observe-only, canli etkilenmez).
+    30 Eki: yeni mantik — trade acilisinda shadow baslar, her tick peak/trail guncelle."""
+    try:
+        d = t.get("dir", "")
+        entry = float(t.get("entry", 0))
+        for _pct in SHADOW_TRAIL_PCTS:
+            supa_post("trailing_shadow", {
+                "trade_id": str(t.get("trade_id","")),
+                "dir": d, "entry": entry, "size": t.get("size",0),
+                "leverage": cfg.get("leverage",2),
+                "shadow_trail_pct": _pct, "shadow_peak": entry,
+                "shadow_stop": (float(t.get("stop")) if t.get("stop") else None),
+                "shadow_status": "OPEN", "opened_date": t.get("date","")
+            })
+        print(f"[SHADOW] OPEN {d} #{t.get('trade_id')} entry={entry:.0f} pcts={SHADOW_TRAIL_PCTS}")
+    except Exception as e:
+        print(f"[SHADOW] open hata (gercek trade etkilenmez): {e}")
+
 def run_trailing_shadow(price):
     try:
         ghosts = supa_get("trailing_shadow?shadow_status=eq.OPEN&select=*") or []
@@ -144,6 +187,14 @@ def run_trailing_shadow(price):
             d = g.get("dir",""); entry = g.get("entry",0); size = g.get("size",0)
             lev = g.get("leverage",2); peak = g.get("shadow_peak") or entry
             sid = g.get("id")
+            _st = g.get("shadow_stop")
+            if _st and ((d == "LONG" and price <= _st) or (d != "LONG" and price >= _st)):
+                pnl,_ = _calc_realistic_pnl(entry, _st, size, "LONG" if d == "LONG" else "SHORT", g.get("opened_date",""), lev)
+                supa_patch(f"trailing_shadow?id=eq.{sid}", {"shadow_status":"CLOSED",
+                    "shadow_exit_price":_st,"shadow_pnl":round(pnl,2),
+                    "shadow_exit_date":datetime.utcnow().isoformat(),"shadow_exit_reason":"SHADOW_STOP"})
+                print(f"[SHADOW] {d} #{g.get('trade_id')} pct={g.get('shadow_trail_pct')} STOP @{_st:.0f} shadow_pnl=${pnl:.0f}")
+                continue
             if d == "LONG":
                 if price > peak:
                     peak = price; supa_patch(f"trailing_shadow?id=eq.{sid}", {"shadow_peak": peak})
@@ -183,20 +234,23 @@ def _record_flip_shadow(entry, stop, tp, size, atr_v, flip_dist_pct, gex, gex_z,
     except Exception as e:
         print(f"[FLIP_SHADOW] record hata (gercek trade etkilenmez): {e}")
 
-def _record_real_flip_shadow(entry, stop, tp, size, atr_v, flip_dist_real, gex, gex_z, lev):
+def _record_real_flip_shadow(entry, stop, tp, size, atr_v, flip_dist_real, gex, gex_z, lev, variant="A", bull_tech=None, bear_tech=None, rsi=None):
     """GERCEK flip mantigiyla (long_ok_real=True) LONG kosulu olusunca ghost long kaydet.
     flip_shadow'dan FARKI: 'flip_near bloke etti' degil, 'gercek flip'e gore ACILMALIYDI' sorusu.
     Ayni anda acik ghost varsa duplike acma (tek episode, overlapping yok)."""
     try:
-        openg = supa_get("real_flip_shadow?status=eq.OPEN&select=id") or []
+        openg = supa_get(f"real_flip_shadow?status=eq.OPEN&variant=eq.{variant}&select=id") or []
         if openg:
             return
         supa_post("real_flip_shadow", {
             "entry": round(entry,2), "stop": round(stop,2), "tp": round(tp,2),
             "size": size, "atr": round(atr_v,2), "flip_dist_real": round(flip_dist_real,4),
-            "gex": gex, "gex_z": gex_z, "status": "OPEN"
+            "gex": gex, "gex_z": gex_z, "status": "OPEN",
+            "bull_tech": bull_tech, "bear_tech": bear_tech,
+            "rsi": round(rsi,2) if rsi is not None else None,
+            "variant": variant
         })
-        print(f"[REAL_FLIP_SHADOW] ghost LONG entry={entry:.0f} stop={stop:.0f} tp={tp:.0f} (gercek flip long_ok)")
+        print(f"[REAL_FLIP_SHADOW] ghost LONG variant={variant} entry={entry:.0f} stop={stop:.0f} tp={tp:.0f}")
     except Exception as e:
         print(f"[REAL_FLIP_SHADOW] record hata (gercek trade etkilenmez): {e}")
 
@@ -680,7 +734,7 @@ def run_trader():
     except Exception as _e: print(f"[SHADOW] cagri hata: {_e}")
     try: run_flip_shadow(price)
     except Exception: pass
-    # try: run_real_flip_shadow(price)  # DISABLED 23 Jul — tablo yok, edge_shadow yerine geçti
+    try: run_real_flip_shadow(price)
     except Exception as _e: print(f"[FLIP_SHADOW] cagri hata: {_e}")
 
     mom_score = None  # default, asagida hesaplanirsa doldurulur
@@ -735,14 +789,39 @@ def run_trader():
     open_trades = supa_get("trades?status=eq.OPEN")
     closed_trades = supa_get("trades?status=eq.CLOSED&order=id.desc&limit=50")
     print(f"[TRADER] Açık: {len(open_trades)} | Kapalı son50: {len(closed_trades)}")
+    _block_new = None
     if check_halt_status():
         _log_alignment(snapshot_ts=d.get("timestamp"), spot=spot, rsi=rsi_v, e9=e9[n], e21=e21[n], e50=e50[n], e200=e200[n], atr=atr_v, bull_tech=bull_tech, bear_tech=bear_tech, gex=gex, hvl=hvl, regime=regime, pyramid_decision=d.get("pyramid_decision"), block_reason="manual_halt", momentum_score=mom_score, funding_rate=funding_rate, funding_z=funding_z, pyramid_total=pyramid_total, pyramid_agreement=("pyr_%s_c4_blocked" % _pyr_dir if _pyr_dir!="neutral" else "neutral"), gex_z=gex_z)
-        print("[TRADER] MANUAL HALT aktif"); return
-    ok, violations = check_invariants(open_trades, closed_trades, price)
+        print("[TRADER] MANUAL HALT aktif — açık pozisyon yönetimi SÜRÜYOR, yeni giriş YOK"); _block_new = "manual_halt"
+    try:
+        _dd_trades = supa_get("trades?status=eq.CLOSED&select=pnl,exit_date&limit=5000") or None
+    except Exception as _e:
+        print(f"[TRADER] DD full-history fetch FAIL ({_e}) — son50 ile devam"); _dd_trades = None
+    ok, violations = check_invariants(open_trades, closed_trades, price, dd_trades=_dd_trades)
     if not ok:
         _log_alignment(snapshot_ts=d.get("timestamp"), spot=spot, rsi=rsi_v, e9=e9[n], e21=e21[n], e50=e50[n], e200=e200[n], atr=atr_v, bull_tech=bull_tech, bear_tech=bear_tech, gex=gex, hvl=hvl, regime=regime, pyramid_decision=d.get("pyramid_decision"), block_reason="invariant", momentum_score=mom_score, funding_rate=funding_rate, funding_z=funding_z, pyramid_total=pyramid_total, pyramid_agreement=("pyr_%s_c4_blocked" % _pyr_dir if _pyr_dir!="neutral" else "neutral"), gex_z=gex_z)
-        print(f"[TRADER] INVARIANT: {violations}"); log_halt("AUTO", violations); return
-    print("[TRADER] Invariants OK")
+        print(f"[TRADER] INVARIANT: {violations} — açık pozisyon yönetimi SÜRÜYOR, yeni giriş YOK"); log_halt("AUTO", violations); _block_new = _block_new or "invariant"
+    if not _block_new: print("[TRADER] Invariants OK")
+
+    # REAL FLIP SHADOW (observe-only, trade durumundan bagimsiz, A/B variant)
+    try:
+        _gamma_an = d.get("gamma_analysis") or {}
+        _long_ok_real = _gamma_an.get("long_ok_real")
+        _flip_dist_real = _gamma_an.get("flip_dist_real_pct") or 0
+        if _long_ok_real:
+            _sm_rf = cfg["atr_stop_mult"]; _tm_rf = cfg["atr_tp_mult"]
+            _sp_rf = price - atr_v*_sm_rf; _tp_rf = price + atr_v*_tm_rf
+            _risk_rf = 10000 * cfg["base_risk"]
+            _sz_rf = round(_risk_rf / (atr_v*_sm_rf), 4)
+            _lev_rf = cfg.get("leverage",2)
+            # Variant A: bull_tech SART (strict - sadece Tip-2 FOMO)
+            if bull_tech and e9[n]>e21[n] and gex>0:
+                _record_real_flip_shadow(price, _sp_rf, _tp_rf, _sz_rf, atr_v, _flip_dist_real, gex, gex_z, _lev_rf, "A", bull_tech, bear_tech, rsi_v)
+            # Variant B: deep neg GEX veto (6 Kas revize - dunku retro 0.33 vs baseline 0.26)
+            if gex_z > -1 and gex > 0:
+                _record_real_flip_shadow(price, _sp_rf, _tp_rf, _sz_rf, atr_v, _flip_dist_real, gex, gex_z, _lev_rf, "B", bull_tech, bear_tech, rsi_v)
+    except Exception as _rfe:
+        print(f"[REAL_FLIP_SHADOW] gate hata (gercek trade etkilenmez): {_rfe}")
 
     flip_near = flip_info.get("flip_near", False) or abs(price-hvl)/price*100 < 0.5
     expiry_day = expiry.get("expiry_day", False)
@@ -917,6 +996,9 @@ def run_trader():
                 })
                 print(f"[TRADER] REGIME EXIT SHORT @${price:.0f} PnL:${pnl:.0f}")
 
+    # EK-T/T1 (1 Ara 2026): halt sadece YENİ GİRİŞİ keser, exit yönetimi yukarıda çalıştı
+    if _block_new:
+        print(f"[TRADER] Yeni giriş ENGELLİ ({_block_new})"); return
     if open_trades:
         _log_alignment(snapshot_ts=d.get("timestamp"), spot=spot, rsi=rsi_v, e9=e9[n], e21=e21[n], e50=e50[n], e200=e200[n], atr=atr_v, bull_tech=bull_tech, bear_tech=bear_tech, gex=gex, hvl=hvl, flip_near=flip_near, regime=regime, pyramid_decision=d.get("pyramid_decision"), block_reason="open_trade", momentum_score=mom_score, funding_rate=funding_rate, funding_z=funding_z, pyramid_total=pyramid_total, pyramid_agreement=("pyr_%s_c4_blocked" % _pyr_dir if _pyr_dir!="neutral" else "neutral"), gex_z=gex_z)
         print("[TRADER] Açık trade var — yeni açılmıyor"); return
@@ -944,6 +1026,12 @@ def run_trader():
 
     long_signal  = bull_tech and e9[n]>e21[n] and price>hvl and gex>0
     short_signal = bear_tech and e9[n]<e21[n] and price<hvl and gex<0
+
+    # SHADOW-ONLY MOD (8 Kas 2026): LONG canliya kapali, sadece shadow sistemleri veri toplar.
+    # 4 ay prospektif: 10 TP / 34 STOP = %23 WR, Fix 1 3/3 STOP. Karar: canli LONG donduruldu.
+    if long_signal:
+        print(f"[TRADER] LONG shadow-only MOD — canli pas (bull={bull_tech} rsi={rsi_v:.1f} gex={gex:.0f})")
+        long_signal = False
 
     # --- FUNDING VETO karari (observe-only): trade akisini DEGISTIRMEZ ---
     funding_veto = None
@@ -983,6 +1071,8 @@ def run_trader():
             "partial_closed": False
         }
         supa_post("trades", tr)
+        try: open_trailing_shadow(tr, cfg)
+        except Exception as _e: print(f"[SHADOW] open_long hata: {_e}")
         print(f"[TRADER] ✅ LONG @${e:.0f} Stop:${sp:.0f} TP:${tp2:.0f} Size:{sz} RR:{rr}")
         _log_alignment(snapshot_ts=d.get("timestamp"), spot=spot, rsi=rsi_v, e9=e9[n], e21=e21[n], e50=e50[n], e200=e200[n], atr=atr_v, bull_tech=bull_tech, bear_tech=bear_tech, gex=gex, hvl=hvl, flip_near=flip_near, regime=regime, pyramid_decision=d.get("pyramid_decision"), long_signal=long_signal, short_signal=short_signal, trade_opened=True, block_reason="opened_long", momentum_score=mom_score, funding_rate=funding_rate, funding_z=funding_z, funding_veto=funding_veto, pyramid_total=pyramid_total, pyramid_agreement=pyramid_agreement, gex_z=gex_z)
 
@@ -1004,6 +1094,8 @@ def run_trader():
             "partial_closed": False
         }
         supa_post("trades", tr)
+        try: open_trailing_shadow(tr, cfg)
+        except Exception as _e: print(f"[SHADOW] open_short hata: {_e}")
         print(f"[TRADER] ✅ SHORT @${e:.0f} Stop:${sp:.0f} TP:${tp2:.0f} Size:{sz} RR:{rr}")
         _log_alignment(snapshot_ts=d.get("timestamp"), spot=spot, rsi=rsi_v, e9=e9[n], e21=e21[n], e50=e50[n], e200=e200[n], atr=atr_v, bull_tech=bull_tech, bear_tech=bear_tech, gex=gex, hvl=hvl, flip_near=flip_near, regime=regime, pyramid_decision=d.get("pyramid_decision"), long_signal=long_signal, short_signal=short_signal, trade_opened=True, block_reason="opened_short", momentum_score=mom_score, funding_rate=funding_rate, funding_z=funding_z, funding_veto=funding_veto, pyramid_total=pyramid_total, pyramid_agreement=pyramid_agreement, gex_z=gex_z)
     

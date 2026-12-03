@@ -849,6 +849,14 @@ def calc_realized_vol(closes, window=30):
     except:
         return 68.0
 try:
+    from options_surface import compute_surface as _compute_surface
+    SURFACE_OK = True
+except Exception as _se:
+    print(f'[surface] import hatasi (yutuldu): {_se}')
+    _compute_surface = lambda: None
+    SURFACE_OK = False
+
+try:
     from taleb_integration_patch import compute_taleb_metrics
     TALEB_OK = True
 except Exception:
@@ -1035,6 +1043,32 @@ def build_data():
     put_oi  = sum(s.get("open_interest", 0) or 0 for s in summaries if s.get("instrument_name", "").endswith("-P"))
     pc_ratio = round(put_oi / call_oi, 3) if call_oi > 0 else 1.0
 
+    # OI data katmani (unique signal research, 4 Kas deploy, 6 Kas fix: default None + empty response log)
+    _perp_oi = None
+    _perp_mark = None
+    _perp_funding_8h = None
+    try:
+        _perp_r = deribit_get("get_book_summary_by_instrument", {"instrument_name": "BTC-PERPETUAL"})
+        if _perp_r and len(_perp_r) > 0:
+            _perp_oi = float(_perp_r[0].get("open_interest", 0) or 0)
+            _perp_mark = float(_perp_r[0].get("mark_price", 0) or 0)
+            _perp_funding_8h = float(_perp_r[0].get("funding_8h", 0) or 0)
+        else:
+            print(f"[OI_DATA] perp fetch: empty/null response (silent fail)")
+    except Exception as _e:
+        print(f"[OI_DATA] perp fetch hata: {_e}")
+    _total_opt_oi_usd = sum(float(s.get("open_interest", 0) or 0) for s in summaries) * spot
+    oi_data_blob = {
+        "perp_oi_btc": round(_perp_oi, 2) if _perp_oi else None,
+        "perp_mark": round(_perp_mark, 2) if _perp_mark else None,
+        "perp_funding_8h": _perp_funding_8h,
+        "spot_perp_spread_pct": round((_perp_mark - spot) / spot * 100, 4) if (_perp_mark and _perp_mark > 0 and spot > 0) else None,
+        "call_oi_btc": round(call_oi, 2),
+        "put_oi_btc": round(put_oi, 2),
+        "total_opt_oi_usd": round(_total_opt_oi_usd, 0),
+        "pc_ratio_oi": pc_ratio
+    }
+
     gamma_regime = "LONG_GAMMA" if spot > flip_point else ("TRANSITION" if abs(spot-flip_point)/max(spot,1)<0.02 else "SHORT_GAMMA")
     if total_net_gex > 0 and front_iv < 60:
         regime = "IDEAL_LONG" if spot > hvl else "BULLISH_HIGH_VOL"
@@ -1087,6 +1121,8 @@ def build_data():
         "long_ok": long_ok,
         "short_ok": short_ok,
         "term_ivs": term_ivs,
+        "oi_data": oi_data_blob,
+        "surface_data": _compute_surface() if SURFACE_OK else None,
         "call_walls": call_walls,
         "put_walls": put_walls,
         "pos_gex_nodes": pos_nodes,
@@ -1454,6 +1490,8 @@ def run_cron():
         "term_ivs": data.get("term_ivs"),
         "hv_30d": data.get("hv_30d"),
         "funding_rate": data.get("funding_rate"),
+        "oi_data": data.get("oi_data"),
+        "surface_data": data.get("surface_data"),
         "vanna_charm": data.get("vanna_charm"),
         "flip_zone": data.get("flip_zone"),
         # ─── Karar Piramidi backend hesabı (Yaklaşım A) ───

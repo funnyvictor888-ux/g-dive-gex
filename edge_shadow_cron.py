@@ -97,7 +97,7 @@ def main():
     align_rows = sb_get(
         f"alignment_log?"
         f"snapshot_ts=eq.{snap_ts}"
-        f"&select=bull_tech,bear_tech,rsi,atr,gex_z,funding_z"
+        f"&select=bull_tech,bear_tech,rsi,atr,gex_z,funding_z,momentum_score"
         f"&limit=1"
     )
     align = align_rows[0] if align_rows else {}
@@ -111,6 +111,7 @@ def main():
         "funding_z": align.get("funding_z"),
         "rsi": align.get("rsi"),
         "atr": align.get("atr"),
+        "momentum_score": align.get("momentum_score"),
     }
 
     # 4) Log — teşhis için

@@ -16,12 +16,26 @@ Live trade akışına DOKUNMAZ. Sadece Supabase'e ghost yazar/günceller.
 Mevcut flip_shadow'a paralel çalışır, ilgili değil.
 """
 
-import os, json, urllib.request
+import regime_score
+import os, json, urllib.request, re
 from datetime import datetime, timezone
 from urllib.error import URLError, HTTPError
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+
+
+def _parse_ts(s):
+    """Supabase timestamps have variable microsecond precision (3, 5, or 6 digits).
+    Python 3.10 fromisoformat only accepts 3 or 6 digits — normalize to 6."""
+    if not s:
+        raise ValueError("empty timestamp")
+    m = re.match(r'^(.*?)\.(\d+)(.*)$', s)
+    if m:
+        base, micro, tz = m.groups()
+        micro = (micro + "000000")[:6]
+        s = f"{base}.{micro}{tz}"
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 # ─────────────────────────────────────────────────────
 # Slot band tanımları — 5 slot, LONG ve SHORT için aynı
@@ -96,6 +110,33 @@ def open_ghost_exists(direction, slot):
 # ─────────────────────────────────────────────────────
 # Ghost açma
 # ─────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────
+# Filter kombo (19 Eyl gate_v2 kararı, YOL Y observe-only)
+# AND kombo: momentum_score >= 1.5 AND funding_z >= 0.5
+# Retrospektif kanıt n=24: 8W/0L, WR %100
+# ─────────────────────────────────────────────────────
+def _compute_filter_pass(m):
+    """AND kombo geçer mi? Veri eksikse None (karar verilemez)."""
+    mom = m.get("momentum_score")
+    fund = m.get("funding_z")
+    if mom is None or fund is None:
+        return None
+    return mom >= 1.5 and fund >= 0.5
+
+def _compute_filter_reason(m):
+    """Filter sebep: passed/momentum_low/funding_low/both_low/data_missing"""
+    mom = m.get("momentum_score")
+    fund = m.get("funding_z")
+    if mom is None or fund is None:
+        return "data_missing"
+    mom_ok = mom >= 1.5
+    fund_ok = fund >= 0.5
+    if mom_ok and fund_ok: return "passed"
+    if not mom_ok and not fund_ok: return "both_low"
+    if not mom_ok: return "momentum_low"
+    return "funding_low"
+
+
 def open_ghost(direction, spot, flip_point, flip_dist_pct, atr, metadata):
     """Yeni ghost trade aç. metadata dict: bull_tech, bear_tech, pyramid_total, gex_z, funding_z, rsi"""
     slot, band = find_slot(flip_dist_pct)
@@ -142,6 +183,10 @@ def open_ghost(direction, spot, flip_point, flip_dist_pct, atr, metadata):
         "gex_z": metadata.get("gex_z"),
         "funding_z": metadata.get("funding_z"),
         "rsi": metadata.get("rsi"),
+        "momentum_score": metadata.get("momentum_score"),
+        "filter_would_pass": _compute_filter_pass(metadata),
+        "filter_reason": _compute_filter_reason(metadata),
+        **{("regime_score" if k=="regime_score" else "regime_di_up"): v for k,v in regime_score.compute_regime_score().items()},
         "status": "OPEN",
         "peak": round(spot, 2),
     }
@@ -187,7 +232,7 @@ def update_open_ghosts(price):
         peak = float(g.get("peak") or entry)
         opened_at = g["opened_at"]
         try:
-            opened_dt = datetime.fromisoformat(opened_at.replace("Z", "+00:00"))
+            opened_dt = _parse_ts(opened_at)
         except Exception:
             continue
         days_held = (now_ts - opened_dt).total_seconds() / 86400
@@ -218,6 +263,121 @@ def update_open_ghosts(price):
                 held_h = (now_ts - opened_dt).total_seconds() / 3600
                 print(f"[EDGE_SHADOW] shadow-TP {label} HIT ghost #{gid} {direction} "
                       f"@${price:.0f} (target ${target:.0f}, held {held_h:.1f}h)")
+
+        # ── TRAILING SHADOW (observe-only, 3 paralel varyant) ──
+        # BE: fiyat entry+1xATR'ye ulaştı mı? Ulaştıysa stop=entry
+        # LOCK: fiyat entry+1.5xATR'ye ulaştı mı? Ulaştıysa stop=entry+0.5xATR
+        # ATR: trail peak-1.5xATR, dinamik takip (sadece aktive olduktan sonra)
+        atr_g = g.get("atr")
+        if atr_g is not None:
+            atr_val = float(atr_g)
+            if direction == "LONG":
+                be_act = entry + 1.0 * atr_val
+                be_stop = entry
+                lock_act = entry + 1.5 * atr_val
+                lock_stop = entry + 0.5 * atr_val
+                atr_act = entry + 1.0 * atr_val
+                atr_trail_stop = max(peak - 1.5 * atr_val, entry) if peak >= atr_act else None
+                variants = [
+                    ("be", be_act, be_stop),
+                    ("lock", lock_act, lock_stop),
+                    ("atr", atr_act, atr_trail_stop),
+                ]
+                for label, act, trail_stop in variants:
+                    if g.get(f"trail_{label}_hit_at") is not None:
+                        continue
+                    if trail_stop is None or peak < act:
+                        continue
+                    if price <= trail_stop:
+                        v_pnl = calc_ghost_pnl(entry, trail_stop, size, direction, days_held)
+                        _patch(f"long_edge_shadow?id=eq.{gid}", {
+                            f"trail_{label}_hit_at": now_iso,
+                            f"trail_{label}_virtual_pnl": v_pnl,
+                        })
+                        print(f"[EDGE_SHADOW] trail-{label} HIT ghost #{gid} LONG "
+                              f"@${price:.0f} stop=${trail_stop:.0f} virtual_pnl=${v_pnl:+.0f}")
+            else:  # SHORT (simetrik)
+                be_act = entry - 1.0 * atr_val
+                be_stop = entry
+                lock_act = entry - 1.5 * atr_val
+                lock_stop = entry - 0.5 * atr_val
+                atr_act = entry - 1.0 * atr_val
+                atr_trail_stop = min(peak + 1.5 * atr_val, entry) if peak <= atr_act else None
+                variants = [
+                    ("be", be_act, be_stop),
+                    ("lock", lock_act, lock_stop),
+                    ("atr", atr_act, atr_trail_stop),
+                ]
+                for label, act, trail_stop in variants:
+                    if g.get(f"trail_{label}_hit_at") is not None:
+                        continue
+                    if trail_stop is None or peak > act:
+                        continue
+                    if price >= trail_stop:
+                        v_pnl = calc_ghost_pnl(entry, trail_stop, size, direction, days_held)
+                        _patch(f"long_edge_shadow?id=eq.{gid}", {
+                            f"trail_{label}_hit_at": now_iso,
+                            f"trail_{label}_virtual_pnl": v_pnl,
+                        })
+                        print(f"[EDGE_SHADOW] trail-{label} HIT ghost #{gid} SHORT "
+                              f"@${price:.0f} stop=${trail_stop:.0f} virtual_pnl=${v_pnl:+.0f}")
+
+        # ── TRAILING SHADOW TIGHT (observe-only, 0.5xATR aktivasyon paralel) ──
+        # BE_tight: fiyat entry+0.5xATR'ye ulaşınca stop=entry
+        # LOCK_tight: fiyat entry+1.0xATR'ye ulaşınca stop=entry+0.3xATR
+        # ATR_tight: trail peak-1.0xATR dinamik (aktivasyon 0.5xATR)
+        if atr_g is not None:
+            atr_val_t = float(atr_g)
+            if direction == "LONG":
+                be_t_act = entry + 0.5 * atr_val_t
+                be_t_stop = entry
+                lock_t_act = entry + 1.0 * atr_val_t
+                lock_t_stop = entry + 0.3 * atr_val_t
+                atr_t_act = entry + 0.5 * atr_val_t
+                atr_t_trail_stop = max(peak - 1.0 * atr_val_t, entry) if peak >= atr_t_act else None
+                variants_t = [
+                    ("be_tight", be_t_act, be_t_stop),
+                    ("lock_tight", lock_t_act, lock_t_stop),
+                    ("atr_tight", atr_t_act, atr_t_trail_stop),
+                ]
+                for label, act, trail_stop in variants_t:
+                    if g.get(f"trail_{label}_hit_at") is not None:
+                        continue
+                    if trail_stop is None or peak < act:
+                        continue
+                    if price <= trail_stop:
+                        v_pnl = calc_ghost_pnl(entry, trail_stop, size, direction, days_held)
+                        _patch(f"long_edge_shadow?id=eq.{gid}", {
+                            f"trail_{label}_hit_at": now_iso,
+                            f"trail_{label}_virtual_pnl": v_pnl,
+                        })
+                        print(f"[EDGE_SHADOW] trail-{label} HIT ghost #{gid} LONG "
+                              f"@${price:.0f} stop=${trail_stop:.0f} virtual_pnl=${v_pnl:+.0f}")
+            else:  # SHORT (simetrik)
+                be_t_act = entry - 0.5 * atr_val_t
+                be_t_stop = entry
+                lock_t_act = entry - 1.0 * atr_val_t
+                lock_t_stop = entry - 0.3 * atr_val_t
+                atr_t_act = entry - 0.5 * atr_val_t
+                atr_t_trail_stop = min(peak + 1.0 * atr_val_t, entry) if peak <= atr_t_act else None
+                variants_t = [
+                    ("be_tight", be_t_act, be_t_stop),
+                    ("lock_tight", lock_t_act, lock_t_stop),
+                    ("atr_tight", atr_t_act, atr_t_trail_stop),
+                ]
+                for label, act, trail_stop in variants_t:
+                    if g.get(f"trail_{label}_hit_at") is not None:
+                        continue
+                    if trail_stop is None or peak > act:
+                        continue
+                    if price >= trail_stop:
+                        v_pnl = calc_ghost_pnl(entry, trail_stop, size, direction, days_held)
+                        _patch(f"long_edge_shadow?id=eq.{gid}", {
+                            f"trail_{label}_hit_at": now_iso,
+                            f"trail_{label}_virtual_pnl": v_pnl,
+                        })
+                        print(f"[EDGE_SHADOW] trail-{label} HIT ghost #{gid} SHORT "
+                              f"@${price:.0f} stop=${trail_stop:.0f} virtual_pnl=${v_pnl:+.0f}")
 
         # Exit kontrolü
         exit_reason = None

@@ -143,6 +143,7 @@ SHADOW_TRAIL_PCT = 0.08
 SHADOW_TRAIL_PCTS = [0.005, 0.01, 0.015, 0.03]  # 30 Eki revize; 3 Ara: 0.03 = AÇIK KUYRUK (TP/partial/DTE yok, canlı trail ile aynı)
 
 def _record_trailing_shadow(t, real_exit, real_pnl, cfg):
+    return  # 4 Ara: devre disi — kapanista ikinci shadow seti aciyordu (cift kayit). Shadow artik sadece acilista (open_trailing_shadow).
     try:
         d = t.get("dir", "")
         entry = t.get("entry", 0)

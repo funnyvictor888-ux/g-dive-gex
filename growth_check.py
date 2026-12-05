@@ -20,9 +20,21 @@ u = os.environ.get("SUPABASE_URL")
 k = os.environ.get("SUPABASE_KEY") or os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
 if not (u and k):
     sys.exit("SUPABASE env yok — önce eval satırını çalıştır.")
-req = urllib.request.Request(f"{u}/rest/v1/trades?status=eq.CLOSED&select=id,pnl,exit_date,notes&limit=5000",
+req = urllib.request.Request(f"{u}/rest/v1/trades?status=eq.CLOSED&select=id,trade_id,pnl,exit_date,notes&limit=5000",
                              headers={"apikey": k, "Authorization": f"Bearer {k}"})
 rows = sorted(json.loads(urllib.request.urlopen(req, timeout=15).read()), key=lambda x: x.get("exit_date") or "")
+# 5 Ara: PARTIAL / CORRECTION satirlarini ana trade'e birlestir (trade basi istatistik bozulmasin)
+import re as _re
+_by = {str(x.get("trade_id")): x for x in rows}
+_keep = []
+for x in rows:
+    m = _re.match(r"(?:PARTIAL|CORRECTION ters-TP) of (\d+)", x.get("notes") or "")
+    if m and m.group(1) in _by:
+        p = _by[m.group(1)]; p["pnl"] = float(p.get("pnl") or 0) + float(x.get("pnl") or 0)
+    else:
+        _keep.append(x)
+print(f"(birlestirme: {len(rows)} satir -> {len(_keep)} trade)")
+rows = _keep
 
 # r_i = pnl / equity_before (tüm geçmiş üzerinden equity, filtre sadece raporlamada)
 eq, recs = CAPITAL, []
@@ -49,7 +61,7 @@ def report(label, rs):
     wins = sum(1 for v in pn if v > 0)
     print(f"\n== {label}  (n={n}, {rs[0]['d']} → {rs[-1]['d']})")
     print(f"  Toplam ${sum(pn):+.0f} | ort ${sum(pn)/n:+.1f}/trade | win {wins}/{n} = %{100*wins/n:.0f}")
-    print(f"  μ (ortalama getiri/trade)       = {mu*100:+.3f}%")
+    print(f"  μ (ortalama getiri/trade)       = {mu*100:+.3f}%   t = {mu/(sd/math.sqrt(n)):+.2f}")
     print(f"  g (zaman-ort. büyüme/trade)     = {g*100:+.3f}%   [μ−σ²/2 ≈ {(mu-sd*sd/2)*100:+.3f}%]")
     print(f"  σ/trade = {sd*100:.2f}%  →  volatilite sürtünmesi σ²/2 = {sd*sd/2*100:.3f}%/trade")
     print(f"  k* (Kelly size çarpanı, mevcut=1.0) = {kbest:.2f}   g(k*) = {gk(kbest)*100:+.3f}%/trade")

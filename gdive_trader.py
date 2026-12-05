@@ -960,6 +960,17 @@ def run_trader():
                 if price <= t1:
                     new_size = size / 2
                     next_wall = put_sup * 0.97 if put_sup else tp * 0.97
+                    if next_wall >= price: next_wall = tp  # 5 Ara: SHORT TP fiyatin ALTINDA kalmali (yoksa aninda sahte TP)
+                    try:  # 5 Ara: kapanan yarinin PnL'i ayri CLOSED satir (onceden kayboluyordu)
+                        _pp, _ = _calc_realistic_pnl(entry, price, new_size, "SHORT", t.get("date",""), cfg["leverage"])
+                        supa_post("trades", {"trade_id": str(int(trade_id) + 1), "date": t.get("date",""), "dir": "SHORT",
+                            "entry": entry, "stop": stop, "tp": tp, "size": new_size, "status": "CLOSED",
+                            "exit_price": price, "exit_date": datetime.utcnow().isoformat(), "pnl": round(_pp, 2),
+                            "regime": t.get("regime"), "signal": t.get("signal"), "partial_closed": True,
+                            "notes": f"PARTIAL of {trade_id} |{int(cfg['third_tp']*100)}%TP@{price:.0f}"})
+                        print(f"[TRADER] PARTIAL kaydi #{trade_id}: yari @{price:.0f} pnl=${_pp:.0f}")
+                    except Exception as _e:
+                        print(f"[TRADER] PARTIAL kayit HATA (trade devam eder): {_e}")
                     supa_patch(f"trades?trade_id=eq.{trade_id}", {
                         "size":new_size,"partial_closed":True,"tp":next_wall,
                         "notes":(t.get("notes","") + f" |{int(cfg['third_tp']*100)}%TP@{price:.0f}")

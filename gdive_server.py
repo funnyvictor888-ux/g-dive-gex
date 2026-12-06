@@ -1672,6 +1672,7 @@ def run_cron():
         "funding_rate": data.get("funding_rate"),
         "oi_data": data.get("oi_data"),
         "surface_data": data.get("surface_data"),
+        "taker_flow": data.get("taker_flow"),  # 6 Ara: snapshots.taker_flow JSONB (önceden DB'ye hiç yazılmıyordu)
         "vanna_charm": data.get("vanna_charm"),
         "flip_zone": data.get("flip_zone"),
         # ─── Karar Piramidi backend hesabı (Yaklaşım A) ───

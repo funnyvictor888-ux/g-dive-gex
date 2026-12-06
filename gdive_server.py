@@ -861,7 +861,9 @@ def fetch_taker_flow_gex(spot):
         oi_delta = oi_raw if isinstance(oi_raw, dict) else {}
         
         near_atm = flow.get("near_atm_flow", {}) if isinstance(flow, dict) else {}
+        near_atm = near_atm if isinstance(near_atm, dict) else {}  # 6 Ara: dusuk hacim float gelmesine guard
         broad = flow.get("broad_flow", {}) if isinstance(flow, dict) else {}
+        broad = broad if isinstance(broad, dict) else {}  # 6 Ara: dusuk hacim float gelmesine guard
         
         net_near = near_atm.get("net_taker_usd", 0)
         net_broad = broad.get("net_taker_usd", 0)

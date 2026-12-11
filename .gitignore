@@ -55,3 +55,4 @@ gex_z_cache.json
 run_c4_cron.sh
 spx_env.sh
 run_edge_shadow_cron.sh
+macro_daily.log

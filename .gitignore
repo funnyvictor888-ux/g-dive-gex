@@ -56,3 +56,5 @@ run_c4_cron.sh
 spx_env.sh
 run_edge_shadow_cron.sh
 macro_daily.log
+alert_env.sh
+watchdog.log

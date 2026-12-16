@@ -59,3 +59,6 @@ macro_daily.log
 alert_env.sh
 watchdog.log
 deribit_env.sh
+
+# Logrotate artiklari (16 Ara 2026)
+*.log.*

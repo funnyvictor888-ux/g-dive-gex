@@ -896,7 +896,7 @@ def fetch_taker_flow_gex(spot):
             "call_put_taker_ratio": cp_ratio,
             "near_atm_net_gamma": oi_delta.get("near_atm_net_gamma", 0),
             "oi_weighted_put_delta": oi_delta.get("oi_weighted_put_delta", 0),
-            "trade_count": flow.get("trade_count", 0),
+            "trade_count": flow.get("n_trades_total", 0),  # [16 Ara fix: fetcher v2 return key "n_trades_total" - eski "trade_count" bulunamiyordu, default 0 yaziliyordu]
             "source": "deribit_flow_fetcher_v2"
         }
     except Exception as e:
@@ -1031,11 +1031,7 @@ except Exception as _se:
     _compute_surface = lambda: None
     SURFACE_OK = False
 
-try:
-    from taleb_integration_patch import compute_taleb_metrics
-    TALEB_OK = True
-except Exception:
-    TALEB_OK = False
+TALEB_OK = False  # [TALEB disabled 16 Ara 2026 - log pollution, direction_correct %21.6 kalibre kirik, module in-place, shadow log short-circuit sayesinde olu]
 
 def dynamic_vol_target(weights, realized, target_vol=0.20, posture="RISK_ON"):
     mults={"RISK_ON":1.0,"RISK_NEUTRAL":0.75,"RISK_OFF":0.5}

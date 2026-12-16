@@ -62,3 +62,5 @@ deribit_env.sh
 
 # Logrotate artiklari (16 Ara 2026)
 *.log.*
+binance_env.sh
+state/

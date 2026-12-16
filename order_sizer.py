@@ -27,7 +27,8 @@ VENUES = {
                 "min_notional": Decimal("0"), "tick": Decimal("0.1")},  # 16 Ara testnet get_instrument: tick 0.1,
 }
 INVERSE = {"BTC-PERPETUAL"}
-RISK_TOL = 0.05          # +-%5
+RISK_TOL = 0.05          # ust sinir: plan riskini en fazla %5 ASABILIR
+RISK_TOL_UNDER = 0.25    # alt sinir: adim yuvarlamasi (floor) kucuk sermayede riski %25e kadar AZALTABILIR (guvenli yon)
 BASE_RISK_USD = 400.0    # C4: planlanan risk = 400 x EC (ec_mult)
 
 
@@ -49,12 +50,13 @@ def round_price(p, tick, exit_side):
     return q * Decimal(str(tick))
 
 
-def plan_order(trade, venue, lev, filters=None, risk_tol=RISK_TOL):
+def plan_order(trade, venue, lev, filters=None, risk_tol=RISK_TOL, scale=1.0):
     """
     trade: dict  {dir: 'LONG'|'SHORT', entry, stop, size, notes(EC:x.xx)}
     venue: 'binance' | 'deribit'
     lev  : paper kaldiraci (cfg['leverage'], C4=2)
     filters: borsadan okunan {step, min_qty, min_notional, tick} (opsiyonel override)
+    scale: canli sermaye / paper equity (testnet=1.0; Binance $500 -> 500/paper_equity). Miktar ve plan riski ayni oranda olceklenir.
     Donus: dict {instrument, entry_side, exit_side, qty(str), stop_trigger(str), risk_planned, risk_order, notional}
     Hata: SizingError -> EMIR GONDERME
     """
@@ -77,10 +79,12 @@ def plan_order(trade, venue, lev, filters=None, risk_tol=RISK_TOL):
     m = re.search(r"EC:\s*([0-9.]+)", trade.get("notes") or "")
     if not m:
         raise SizingError("notes'ta EC: yok — planlanan risk bilinmiyor, emir yok")
-    risk_planned = BASE_RISK_USD * float(m.group(1))
+    if not (0 < scale <= 1.0):
+        raise SizingError(f"scale {scale} (0,1] disinda")
+    risk_planned = BASE_RISK_USD * float(m.group(1)) * scale
 
     dist = abs(entry - stop)
-    qty = floor_to(size * lev, f["step"])                     # <-- ANA KURAL
+    qty = floor_to(size * lev * scale, f["step"])             # <-- ANA KURAL
     if qty < f["min_qty"]:
         raise SizingError(f"qty {qty} < min {f['min_qty']}")
     notional = qty * Decimal(str(entry))
@@ -88,9 +92,10 @@ def plan_order(trade, venue, lev, filters=None, risk_tol=RISK_TOL):
         raise SizingError(f"notional {notional:.2f} < min {f['min_notional']}")
 
     risk_order = float(qty) * dist
-    if abs(risk_order / risk_planned - 1) > risk_tol:
+    dev = risk_order / risk_planned - 1
+    if dev > risk_tol or dev < -RISK_TOL_UNDER:
         raise SizingError(f"RISK UYUSMAZ: emir riski ${risk_order:.2f} vs plan ${risk_planned:.2f} "
-                          f"(qty={qty}, dist={dist:.0f}) — size/lev/birim hatasi olabilir")
+                          f"(sapma {dev:+.1%}, qty={qty}, dist={dist:.0f}) — size/lev/birim hatasi olabilir")
 
     entry_side = "SELL" if d == "SHORT" else "BUY"
     exit_side = "BUY" if d == "SHORT" else "SELL"
@@ -98,7 +103,7 @@ def plan_order(trade, venue, lev, filters=None, risk_tol=RISK_TOL):
     return {"instrument": f["instrument"], "dir": d, "entry_side": entry_side, "exit_side": exit_side,
             "qty": format(qty.normalize(), "f"), "stop_trigger": format(trig.normalize(), "f"),
             "risk_planned": round(risk_planned, 2), "risk_order": round(risk_order, 2),
-            "notional": float(round(notional, 2))}
+            "notional": float(round(notional, 2)), "risk_dev": round(dev, 4)}
 
 
 # ---------------- birim testleri ----------------
@@ -139,6 +144,14 @@ def _tests():
     # yuvarlama kaynakli asiri kucuk pozisyon -> risk tol disi
     try: plan_order({"dir": "LONG", "entry": 50000, "stop": 30000, "size": 0.0003, "notes": "EC:0.03"}, "binance", 2); raise AssertionError
     except SizingError: ok += 1
+    # scale: $500 canli / $13,400 paper -> #54 qty ~0.0053, risk ~$7.5
+    p = plan_order(t54, "deribit", 2, scale=500/13400)
+    assert p["qty"] == "0.0052" and abs(p["risk_order"] / (200*500/13400) - 1) < 0.05, p; ok += 1
+    # scale ile Binance min notional ($50) yakalanir: 0.005 BTC x 47k = $235 OK; daha kucuk scale -> red
+    try: plan_order(t54, "binance", 2, scale=0.005); raise AssertionError
+    except SizingError: ok += 1
+    try: plan_order(t54, "binance", 2, scale=1.5); raise AssertionError
+    except SizingError as e: assert "scale" in str(e); ok += 1
     print(f"order_sizer: {ok}/{ok} test GECTI")
 
 

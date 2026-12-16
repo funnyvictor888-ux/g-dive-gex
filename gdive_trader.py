@@ -190,9 +190,9 @@ def run_trailing_shadow(price):
             sid = g.get("id")
             _st = g.get("shadow_stop")
             if _st and ((d == "LONG" and price <= _st) or (d != "LONG" and price >= _st)):
-                pnl,_ = _calc_realistic_pnl(entry, _st, size, "LONG" if d == "LONG" else "SHORT", g.get("opened_date",""), lev)
+                pnl,_ = _calc_realistic_pnl(entry, price, size, "LONG" if d == "LONG" else "SHORT", g.get("opened_date",""), lev)
                 supa_patch(f"trailing_shadow?id=eq.{sid}", {"shadow_status":"CLOSED",
-                    "shadow_exit_price":_st,"shadow_pnl":round(pnl,2),
+                    "shadow_exit_price":price,"shadow_pnl":round(pnl,2),
                     "shadow_exit_date":datetime.utcnow().isoformat(),"shadow_exit_reason":"SHADOW_STOP"})
                 print(f"[SHADOW] {d} #{g.get('trade_id')} pct={g.get('shadow_trail_pct')} STOP @{_st:.0f} shadow_pnl=${pnl:.0f}")
                 continue
@@ -305,8 +305,8 @@ def _calc_realistic_pnl(entry, exit_price, size, direction, opened_date_str, lev
     else:
         gross_pnl = (entry - exit_price) * size * leverage
 
-    notional_in = entry * size
-    notional_out = exit_price * size
+    notional_in = entry * size * leverage   # 16 Ara: maliyet ekonomik pozisyon uzerinden (gross ile tutarli)
+    notional_out = exit_price * size * leverage
 
     fee_in = notional_in * COST_CONFIG["taker_fee_rate"]
     fee_out = notional_out * COST_CONFIG["taker_fee_rate"]
@@ -892,14 +892,14 @@ def run_trader():
                     continue
             
             if price <= stop:
-                pnl, _cost = _calc_realistic_pnl(entry, stop, size, "LONG", t.get("date",""), cfg["leverage"])
+                pnl, _cost = _calc_realistic_pnl(entry, price, size, "LONG", t.get("date",""), cfg["leverage"])
                 supa_patch(f"trades?trade_id=eq.{trade_id}", {
-                    "status":"CLOSED","exit_price":stop,
+                    "status":"CLOSED","exit_price":price,
                     "exit_date":datetime.utcnow().isoformat(),
                     "pnl":round(pnl,2),
-                    "notes":(t.get("notes","") + " |STOP")
+                    "notes":(t.get("notes","") + f" |STOP lvl={stop:.0f} fill=tick")
                 })
-                print(f"[TRADER] STOP LONG @${stop:.0f} PnL:${pnl:.0f}")
+                print(f"[TRADER] STOP LONG @${price:.0f} lvl={stop:.0f} PnL:${pnl:.0f}")
             
             elif price >= tp:
                 pnl, _cost = _calc_realistic_pnl(entry, tp, size, "LONG", t.get("date",""), cfg["leverage"])
@@ -979,14 +979,14 @@ def run_trader():
                     continue
             
             if price >= stop:
-                pnl, _cost = _calc_realistic_pnl(entry, stop, size, "SHORT", t.get("date",""), cfg["leverage"])
+                pnl, _cost = _calc_realistic_pnl(entry, price, size, "SHORT", t.get("date",""), cfg["leverage"])
                 supa_patch(f"trades?trade_id=eq.{trade_id}", {
-                    "status":"CLOSED","exit_price":stop,
+                    "status":"CLOSED","exit_price":price,
                     "exit_date":datetime.utcnow().isoformat(),
                     "pnl":round(pnl,2),
-                    "notes":(t.get("notes","") + " |STOP")
+                    "notes":(t.get("notes","") + f" |STOP lvl={stop:.0f} fill=tick")
                 })
-                print(f"[TRADER] STOP SHORT @${stop:.0f} PnL:${pnl:.0f}")
+                print(f"[TRADER] STOP SHORT @${price:.0f} lvl={stop:.0f} PnL:${pnl:.0f}")
             
             elif price <= tp:
                 pnl, _cost = _calc_realistic_pnl(entry, tp, size, "SHORT", t.get("date",""), cfg["leverage"])

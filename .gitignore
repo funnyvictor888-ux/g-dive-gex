@@ -58,3 +58,4 @@ run_edge_shadow_cron.sh
 macro_daily.log
 alert_env.sh
 watchdog.log
+deribit_env.sh

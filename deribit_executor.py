@@ -1,170 +1,210 @@
 #!/usr/bin/env python3
 """
-deribit_executor.py — Deribit API client (altyapı Adim 3a+3b+3c+3d)
+deribit_executor.py — Deribit API istemcisi, v2 (16 Ara 2026)
 
-MODE (env DERIBIT_MODE):
-  dry     — hic API cagirisi, print mock (default, en guvenli)
-  testnet — test.deribit.com (sahte para, 100 BTC bonus)
-  live    — www.deribit.com (GERCEK PARA, en son aktive)
+v1'e gore duzeltmeler:
+  1) Varsayilan enstruman LINEAR BTC_USDC-PERPETUAL (miktar BTC, PnL USD — paper modeliyle ayni).
+     INVERSE BTC-PERPETUAL (miktar USD!) yazma fonksiyonlarinda REDDEDILIR.
+  2) Stop / trailing emirleri reduce_only=true ZORUNLU (pozisyon kapaliyken ters pozisyon acamaz).
+  3) Ag hatasi / timeout artik yakalaniyor: {"unknown": True} -> cagiran query_by_label ile dogrular, KOR TEKRAR YOK.
+  4) Tek tip donus: {"ok", "data", "error", "code", "unknown"} (v1: HTTP hatasinda None, ag hatasinda exception).
+  5) Pozisyon/emir sorgulari linear icin currency=USDC (v1 'BTC' -> linear pozisyonlari GORMEZDI; testnet'te teyit et).
+  6) Idempotency: label zorunlu; query_by_label() (private/get_order_state_by_label).
+  7) Trailing stop (type=trailing_stop, trigger_offset USD). Miktar hesabi BURADA YOK -> order_sizer.plan_order().
 
-Fonksiyonlar:
-  Read-only: ping, get_account_summary, get_positions, get_open_orders
-  Write    : place_limit_order, place_market_order, place_stop_market,
-             modify_order, cancel_order, cancel_all
-  Smoke    : smoke_test (limit $20k, cok altta, cancel — safe)
-
-Trader TAMAMEN BAGIMSIZ. gdive_server/gdive_trader'a dokunmaz.
-
-CLI:
-  python3 deribit_executor.py <ping|account|positions|orders|smoke_test>
+MODE (env DERIBIT_MODE): dry (varsayilan) | testnet | live
+LIVE yazma ek olarak DERIBIT_WRITE_CONFIRM=yes ister (v1'de yoktu).
+CLI: python3 deribit_executor.py <ping|account|positions|orders|instrument|smoke_test>
 """
-import os, sys, json, time, urllib.request, urllib.error, urllib.parse
+import json, os, socket, sys, time, urllib.error, urllib.parse, urllib.request
 
 MODE = os.environ.get('DERIBIT_MODE', 'dry').lower()
 CLIENT_ID = os.environ.get('DERIBIT_CLIENT_ID', '')
 CLIENT_SECRET = os.environ.get('DERIBIT_CLIENT_SECRET', '')
-API_URL = os.environ.get('DERIBIT_API_URL', 'https://test.deribit.com/api/v2')
-
+BASES = {'testnet': 'https://test.deribit.com/api/v2', 'live': 'https://www.deribit.com/api/v2'}
 if MODE not in ('dry', 'testnet', 'live'):
-    print(f"[FATAL] DERIBIT_MODE gecersiz: {MODE} (dry/testnet/live)"); sys.exit(2)
+    raise SystemExit(f"[FATAL] DERIBIT_MODE gecersiz: {MODE} (dry/testnet/live)")
+API_URL = (os.environ.get('DERIBIT_API_URL') or BASES.get(MODE, BASES['testnet'])).rstrip('/')
 if MODE == 'live' and 'test.deribit.com' in API_URL:
-    print(f"[FATAL] MODE=live ama API_URL testnet: {API_URL}"); sys.exit(2)
+    raise SystemExit(f"[FATAL] MODE=live ama API_URL testnet: {API_URL}")
 if MODE == 'testnet' and 'test.deribit.com' not in API_URL:
-    print(f"[FATAL] MODE=testnet ama API_URL testnet degil: {API_URL}"); sys.exit(2)
+    raise SystemExit(f"[FATAL] MODE=testnet ama API_URL testnet degil: {API_URL}")
 
-# ---------- Auth (3a) ----------
-_token_cache = {'access_token': None, 'expires_at': 0}
+INSTRUMENT = 'BTC_USDC-PERPETUAL'
+CURRENCY = 'USDC'            # linear enstrumanlar USDC altinda listelenir
+INVERSE = {'BTC-PERPETUAL'}
+TIMEOUT = 15
+_token = {'access_token': None, 'expires_at': 0}
+
+
+def _res(ok, data=None, error=None, code=None, unknown=False):
+    return {'ok': ok, 'data': data, 'error': error, 'code': code, 'unknown': unknown}
+
 
 def _auth():
-    if MODE == 'dry':
-        return 'DRY_TOKEN'
     now = time.time()
-    if _token_cache['access_token'] and _token_cache['expires_at'] - 60 > now:
-        return _token_cache['access_token']
-    url = f"{API_URL}/public/auth?grant_type=client_credentials&client_id={CLIENT_ID}&client_secret={CLIENT_SECRET}"
-    r = urllib.request.urlopen(url, timeout=10).read()
-    res = json.loads(r).get('result', {})
-    _token_cache['access_token'] = res['access_token']
-    _token_cache['expires_at'] = now + res.get('expires_in', 900)
-    return _token_cache['access_token']
+    if _token['access_token'] and _token['expires_at'] - 60 > now:
+        return _token['access_token']
+    if not CLIENT_ID or not CLIENT_SECRET:
+        raise RuntimeError("DERIBIT_CLIENT_ID/SECRET env yok")
+    q = urllib.parse.urlencode({'grant_type': 'client_credentials', 'client_id': CLIENT_ID,
+                                'client_secret': CLIENT_SECRET})
+    raw = urllib.request.urlopen(f"{API_URL}/public/auth?{q}", timeout=10).read()
+    res = json.loads(raw).get('result') or {}
+    if 'access_token' not in res:
+        raise RuntimeError(f"auth basarisiz: {raw[:200]!r}")
+    _token['access_token'] = res['access_token']
+    _token['expires_at'] = now + res.get('expires_in', 900)
+    return _token['access_token']
 
-def _call(endpoint, params=None, private=False):
+
+def _call(endpoint, params=None, private=False, write=False):
+    params = {k: v for k, v in (params or {}).items() if v is not None}
     if MODE == 'dry':
-        print(f"[DRY {endpoint}] params={params}")
-        return {'dry_run': True, 'endpoint': endpoint, 'params': params}
-    qs = '?' + urllib.parse.urlencode(params) if params else ''
-    url = f"{API_URL}/{endpoint}{qs}"
-    headers = {'Authorization': f"Bearer {_auth()}"} if private else {}
-    req = urllib.request.Request(url, headers=headers)
+        print(f"[DRY {endpoint}] {params}")
+        return _res(True, {'dry_run': True, 'endpoint': endpoint, 'params': params})
+    if write and MODE == 'live' and os.environ.get('DERIBIT_WRITE_CONFIRM') != 'yes':
+        return _res(False, error="LIVE write blocked: DERIBIT_WRITE_CONFIRM=yes gerekli")
+    for k, v in list(params.items()):
+        if isinstance(v, bool):
+            params[k] = str(v).lower()
+    url = f"{API_URL}/{endpoint}" + ('?' + urllib.parse.urlencode(params) if params else '')
     try:
-        r = urllib.request.urlopen(req, timeout=15).read()
-        return json.loads(r).get('result')
+        headers = {'Authorization': f"Bearer {_auth()}"} if private else {}
+    except Exception as e:
+        return _res(False, error=f"auth: {e}")
+    try:
+        raw = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=TIMEOUT).read()
+        j = json.loads(raw)
+        if 'error' in j:
+            return _res(False, error=j['error'].get('message'), code=j['error'].get('code'))
+        return _res(True, j.get('result'))
     except urllib.error.HTTPError as e:
-        body = e.read().decode()[:300]
-        print(f"[CALL {endpoint} HTTPError {e.code}] {body}")
-        return None
+        body = e.read().decode(errors='replace')[:400]
+        try:
+            err = json.loads(body).get('error', {})
+            return _res(False, error=f"{err.get('message')} {err.get('data') or ''}".strip(), code=err.get('code'))
+        except Exception:
+            return _res(False, error=f"HTTP {e.code}: {body}", code=e.code, unknown=(write and e.code >= 500))
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
+        return _res(False, error=f"ag hatasi: {e}", unknown=write)
 
-# ---------- Read-only (3b) ----------
-def ping():
-    return _call('public/get_time')
 
-def get_account_summary(currency='BTC'):
-    return _call('private/get_account_summary', {'currency': currency}, private=True)
+def _guard(instrument):
+    if instrument in INVERSE:
+        return _res(False, error=f"INVERSE {instrument} yasak (miktar USD, PnL BTC) — {INSTRUMENT} kullan")
+    return None
 
-def get_positions(currency='BTC'):
-    return _call('private/get_positions', {'currency': currency}, private=True)
 
-def get_open_orders(currency='BTC'):
-    return _call('private/get_open_orders_by_currency', {'currency': currency}, private=True)
+# ---------- READ ----------
+def ping():                       return _call('public/get_time')
+def get_instrument(inst=INSTRUMENT): return _call('public/get_instrument', {'instrument_name': inst})
+def get_ticker(inst=INSTRUMENT):  return _call('public/ticker', {'instrument_name': inst})
+def get_account_summary(currency=CURRENCY): return _call('private/get_account_summary', {'currency': currency}, private=True)
+def get_positions(currency=CURRENCY):       return _call('private/get_positions', {'currency': currency, 'kind': 'future'}, private=True)
+def get_open_orders(currency=CURRENCY):     return _call('private/get_open_orders_by_currency', {'currency': currency}, private=True)
+def query_by_label(label, currency=CURRENCY):
+    return _call('private/get_order_state_by_label', {'currency': currency, 'label': label}, private=True)
 
-# ---------- Write (3c) ----------
-def place_limit_order(instrument, side, amount, price, label=None, post_only=True, reduce_only=False):
-    endpoint = 'private/buy' if side.lower() == 'buy' else 'private/sell'
-    params = {'instrument_name': instrument, 'amount': amount, 'type': 'limit',
-              'price': price, 'post_only': str(post_only).lower(),
-              'reduce_only': str(reduce_only).lower()}
-    if label: params['label'] = label
-    return _call(endpoint, params, private=True)
 
-def place_market_order(instrument, side, amount, label=None, reduce_only=False):
-    endpoint = 'private/buy' if side.lower() == 'buy' else 'private/sell'
-    params = {'instrument_name': instrument, 'amount': amount, 'type': 'market',
-              'reduce_only': str(reduce_only).lower()}
-    if label: params['label'] = label
-    return _call(endpoint, params, private=True)
+def get_filters(inst=INSTRUMENT):
+    """order_sizer.plan_order(filters=...) icin: min_trade_amount, contract_size, tick_size"""
+    r = get_instrument(inst)
+    if not r['ok'] or (r['data'] or {}).get('dry_run'):
+        return r
+    d = r['data']
+    return _res(True, {'step': d.get('contract_size'), 'min_qty': d.get('min_trade_amount'),
+                       'tick': d.get('tick_size'), 'kind': d.get('kind'),
+                       'settlement_currency': d.get('settlement_currency')})
 
-def place_stop_market(instrument, side, amount, trigger_price, trigger='mark_price', label=None, reduce_only=False):
-    endpoint = 'private/buy' if side.lower() == 'buy' else 'private/sell'
-    params = {'instrument_name': instrument, 'amount': amount, 'type': 'stop_market',
-              'trigger_price': trigger_price, 'trigger': trigger,
-              'reduce_only': str(reduce_only).lower()}
-    if label: params['label'] = label
-    return _call(endpoint, params, private=True)
 
-def modify_order(order_id, new_price=None, new_amount=None):
-    params = {'order_id': order_id}
-    if new_price is not None: params['price'] = new_price
-    if new_amount is not None: params['amount'] = new_amount
-    return _call('private/edit', params, private=True)
+# ---------- WRITE ----------
+def place_market_order(side, amount, label, instrument=INSTRUMENT, reduce_only=False):
+    g = _guard(instrument)
+    if g: return g
+    ep = 'private/buy' if side.lower() == 'buy' else 'private/sell'
+    return _call(ep, {'instrument_name': instrument, 'amount': amount, 'type': 'market',
+                      'label': label, 'reduce_only': reduce_only}, private=True, write=True)
+
+
+def place_limit_order(side, amount, price, label, instrument=INSTRUMENT, post_only=True, reduce_only=False):
+    g = _guard(instrument)
+    if g: return g
+    ep = 'private/buy' if side.lower() == 'buy' else 'private/sell'
+    return _call(ep, {'instrument_name': instrument, 'amount': amount, 'type': 'limit', 'price': price,
+                      'post_only': post_only, 'reduce_only': reduce_only, 'label': label},
+                 private=True, write=True)
+
+
+def place_stop_market(side, amount, trigger_price, label, instrument=INSTRUMENT, trigger='mark_price'):
+    """reduce_only ZORUNLU (parametre olarak acilmaz)."""
+    g = _guard(instrument)
+    if g: return g
+    ep = 'private/buy' if side.lower() == 'buy' else 'private/sell'
+    return _call(ep, {'instrument_name': instrument, 'amount': amount, 'type': 'stop_market',
+                      'trigger_price': trigger_price, 'trigger': trigger, 'reduce_only': True,
+                      'label': label}, private=True, write=True)
+
+
+def place_trailing_stop(side, amount, trigger_offset_usd, label, instrument=INSTRUMENT, trigger='mark_price'):
+    """Deribit trailing offset USD (mutlak). C4 TRAIL_PCT=0.03 -> offset = 0.03 x fiyat (yerlestirme aninda).
+    FARK: paper yuzdesel ve trough<entry olunca aktif; Deribit mutlak ve hemen aktif. Testnet'te davranisi karsilastir."""
+    g = _guard(instrument)
+    if g: return g
+    ep = 'private/buy' if side.lower() == 'buy' else 'private/sell'
+    return _call(ep, {'instrument_name': instrument, 'amount': amount, 'type': 'trailing_stop',
+                      'trigger_offset': trigger_offset_usd, 'trigger': trigger, 'reduce_only': True,
+                      'label': label}, private=True, write=True)
+
+
+def modify_order(order_id, new_price=None, new_amount=None, new_trigger=None):
+    return _call('private/edit', {'order_id': order_id, 'price': new_price, 'amount': new_amount,
+                                  'trigger_price': new_trigger}, private=True, write=True)
+
 
 def cancel_order(order_id):
-    return _call('private/cancel', {'order_id': order_id}, private=True)
+    return _call('private/cancel', {'order_id': order_id}, private=True, write=True)
 
-def cancel_all(currency='BTC', kind=None):
-    params = {'currency': currency}
-    if kind: params['kind'] = kind
-    return _call('private/cancel_all_by_currency', params, private=True)
 
-# ---------- Smoke test ----------
+def cancel_all(currency=CURRENCY):
+    return _call('private/cancel_all_by_currency', {'currency': currency}, private=True, write=True)
+
+
+# ---------- smoke (testnet only, pozisyon ACMAZ) ----------
 def smoke_test():
-    """Guvenli test: BTC-PERP limit buy 10 contracts @ $20,000 (spotun yarisi, fill imkansiz) + cancel."""
-    if MODE == 'live':
-        print("[SMOKE] MODE=live icin DEVRE DISI"); return
-    print(f"[SMOKE] MODE={MODE}")
-    print("[1/3] Limit buy 10 contracts @ $20,000 (post_only, spotun cok altinda)")
-    r = place_limit_order('BTC-PERPETUAL', 'buy', 10, 20000, label='smoke-test', post_only=True)
-    if not r or (isinstance(r, dict) and r.get('dry_run')):
-        print("  (dry/null)"); return
-    order = r.get('order', {})
-    oid = order.get('order_id')
-    print(f"  Order ID: {oid}  state: {order.get('order_state')}  price: {order.get('price')}")
-    if not oid: print("  order_id YOK, cancel atlandi"); return
-    print("[2/3] Open orders check")
-    for o in (get_open_orders('BTC') or []):
-        if o.get('label') == 'smoke-test':
-            print(f"  FOUND: {o.get('order_id')[:12]} {o.get('direction')} {o.get('amount')} @ {o.get('price')}")
-    print(f"[3/3] Cancel {oid}")
-    print(f"  Result: {cancel_order(oid)}")
+    if MODE != 'testnet':
+        print("[SMOKE] sadece MODE=testnet"); return False
+    steps = [('ping', ping()), ('instrument filters', get_filters()), ('account USDC', get_account_summary())]
+    t = get_ticker()
+    steps.append(('ticker', t))
+    px = (t['data'] or {}).get('mark_price') if t['ok'] else None
+    if px:
+        lab = f"smk-{int(time.time())}"
+        steps.append(('inverse guard', _res(bool(place_market_order('buy', 10, 'x', 'BTC-PERPETUAL')['error']), 'reddedildi')))
+        steps.append(('limit buy @%50 post_only', place_limit_order('buy', 0.001, round(px * 0.5), lab)))
+        q = query_by_label(lab); steps.append(('query_by_label', q))
+        oid = next((o.get('order_id') for o in (q['data'] or []) if isinstance(o, dict)), None) if q['ok'] else None
+        if oid: steps.append(('cancel limit', cancel_order(oid)))
+        slab = f"smks-{int(time.time())}"
+        steps.append(('stop reduce_only @%150', place_stop_market('buy', 0.001, round(px * 1.5), slab)))
+        q2 = query_by_label(slab); steps.append(('query stop', q2))
+        sid = next((o.get('order_id') for o in (q2['data'] or []) if isinstance(o, dict)), None) if q2['ok'] else None
+        if sid: steps.append(('cancel stop', cancel_order(sid)))
+    allok = True
+    for name, r in steps:
+        allok &= bool(r.get('ok'))
+        print(f"  [{'OK ' if r.get('ok') else 'ERR'}] {name}: {r.get('error') or ''} "
+              f"{json.dumps(r.get('data'), default=str)[:160]}")
+    print("=== SMOKE " + ("GECTI ===" if allok else "BASARISIZ ==="))
+    return allok
 
-# ---------- CLI ----------
-def _fmt_account(acc):
-    if not acc or (isinstance(acc, dict) and acc.get('dry_run')): print("  (dry mock)"); return
-    for k in ['equity', 'balance', 'available_funds', 'initial_margin', 'maintenance_margin', 'total_pl']:
-        print(f"  {k:22s} {acc.get(k)}")
-
-def _fmt_positions(pos):
-    if not pos: print("  (pozisyon yok)"); return
-    if isinstance(pos, dict) and pos.get('dry_run'): print("  (dry mock)"); return
-    for p in pos:
-        print(f"  {p.get('instrument_name')} dir={p.get('direction')} size={p.get('size')} avg={p.get('average_price')} pl={p.get('floating_profit_loss')}")
-
-def _fmt_orders(orders):
-    if not orders: print("  (acik order yok)"); return
-    if isinstance(orders, dict) and orders.get('dry_run'): print("  (dry mock)"); return
-    for o in orders:
-        print(f"  {o.get('order_id')[:12]} {o.get('instrument_name')} {o.get('direction')} {o.get('order_type')} amt={o.get('amount')} price={o.get('price')} state={o.get('order_state')}")
-
-def main():
-    print(f"[deribit_executor] MODE={MODE} URL={API_URL}")
-    if len(sys.argv) < 2:
-        print("Usage: python3 deribit_executor.py <ping|account|positions|orders|smoke_test>"); sys.exit(1)
-    cmd = sys.argv[1]
-    if cmd == 'ping': print(f"ping: {ping()}")
-    elif cmd == 'account': print("[ACCOUNT BTC]"); _fmt_account(get_account_summary('BTC'))
-    elif cmd == 'positions': print("[POSITIONS BTC]"); _fmt_positions(get_positions('BTC'))
-    elif cmd == 'orders': print("[OPEN ORDERS BTC]"); _fmt_orders(get_open_orders('BTC'))
-    elif cmd == 'smoke_test': smoke_test()
-    else: print(f"Bilinmeyen: {cmd}"); sys.exit(1)
 
 if __name__ == '__main__':
-    main()
+    print(f"[deribit_executor v2] MODE={MODE} URL={API_URL} INSTRUMENT={INSTRUMENT}")
+    cmds = {'ping': ping, 'account': get_account_summary, 'positions': get_positions, 'orders': get_open_orders,
+            'instrument': get_filters, 'smoke_test': smoke_test}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+        print("Kullanim: " + " | ".join(cmds)); sys.exit(1)
+    r = cmds[sys.argv[1]]()
+    if isinstance(r, dict):
+        print(json.dumps(r, indent=2, default=str)[:4000])

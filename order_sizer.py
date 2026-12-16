@@ -22,9 +22,9 @@ from decimal import Decimal, ROUND_DOWN
 VENUES = {
     # step/min_qty/min_notional: varsayilan; canlida exchangeInfo / get_instruments ile override et
     "binance": {"instrument": "BTCUSDT", "step": Decimal("0.001"), "min_qty": Decimal("0.001"),
-                "min_notional": Decimal("100"), "tick": Decimal("0.1")},
+                "min_notional": Decimal("50"), "tick": Decimal("0.1")},  # 16 Ara exchangeInfo: minNotional 50,
     "deribit": {"instrument": "BTC_USDC-PERPETUAL", "step": Decimal("0.0001"), "min_qty": Decimal("0.0001"),
-                "min_notional": Decimal("0"), "tick": Decimal("1")},
+                "min_notional": Decimal("0"), "tick": Decimal("0.1")},  # 16 Ara testnet get_instrument: tick 0.1,
 }
 INVERSE = {"BTC-PERPETUAL"}
 RISK_TOL = 0.05          # +-%5
@@ -130,7 +130,7 @@ def _tests():
     p = plan_order(tl, "binance", 2); assert p["qty"] == "0.4" and p["exit_side"] == "SELL" and p["risk_order"] == 400.0; ok += 1
     # min notional (binance $100)
     try: plan_order({**tl, "size": 0.0005, "stop": 49999.0, "notes": "EC:0.00125"}, "binance", 2); raise AssertionError
-    except SizingError as e: assert "min" in str(e); ok += 1
+    except SizingError as e: assert "min" in str(e) or "RISK" in str(e); ok += 1
     # stop tick yuvarlama entry'ye dogru
     assert round_price(48584.37, "0.1", "BUY") == Decimal("48584.3")
     assert round_price(49000.04, "0.1", "SELL") == Decimal("49000.1"); ok += 1

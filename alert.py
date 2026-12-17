@@ -22,14 +22,14 @@ def send_alert(severity, title, body=""):
         return False
     emoji, name = SEV.get(severity, ('•', '?'))
     ts = datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')
-    msg = f"{emoji} *G-DIVE Sev{severity} {name}*\n*{title}*"
+    msg = f"{emoji} G-DIVE Sev{severity} {name}\n{title}"
     if body:
         msg += f"\n\n{body}"
-    msg += f"\n\n_{ts}_"
+    msg += f"\n\n{ts}"
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     data = json.dumps({
         "chat_id": TG_CHAT_ID, "text": msg,
-        "parse_mode": "Markdown", "disable_web_page_preview": True
+        "disable_web_page_preview": True
     }).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     try:

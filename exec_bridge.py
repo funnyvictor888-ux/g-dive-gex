@@ -99,9 +99,14 @@ def save_state(st):
 
 def halt(reason, st):
     os.makedirs(STATE_DIR, exist_ok=True)
+    # 18 Ara fix: Idempotent — HALT_F zaten varsa alert yollama (spam onleme).
+    already_halted = os.path.exists(HALT_F)
     with open(HALT_F, "w") as f:
         f.write(f"{now()} {reason}\n")
-    alert(1, "HALT", reason)
+    log("HALT", reason=reason, retrigger=already_halted)
+    if not already_halted:
+        alert(1, "HALT - kopru durduruldu",
+              f"Sebep: {reason}\n\nAksiyon: Sebebi incele, dogru ise 'rm state/BRIDGE_HALT' ile yeniden baslat.")
 
 
 def fmtq(x):
@@ -134,8 +139,9 @@ def exchange_position(st):
         return None, r
     if VENUE == "deribit":
         rows = [p for p in (r["data"] or []) if p.get("instrument_name") == OS.VENUES["deribit"]["instrument"]]
-        # TESTNET'TE DOGRULA: linear'da 'size' BTC cinsinden, short'ta negatif mi? Ham alanlar log'a yaziliyor.
-        q = sum((Decimal(str(p.get("size", 0))) for p in rows), Decimal(0))
+        # 18 Ara DOGRULANDI: Deribit linear'da 'size' = USDC contract sayisi (YANLIS).
+        # Dogru BTC alani 'size_currency' (veya 'delta'). Kanit: size=-5840 contract = -0.1274 BTC.
+        q = sum((Decimal(str(p.get("size_currency", p.get("delta", 0)))) for p in rows), Decimal(0))
     else:
         q = sum((Decimal(str(p.get("positionAmt", 0))) for p in (r["data"] or [])), Decimal(0))
     return q, r
